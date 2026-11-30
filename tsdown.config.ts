@@ -11,5 +11,24 @@ export default defineConfig([
     outDir: "dist",
     platform: "node",
     format: "esm",
+    clean: false,
+  },
+  {
+    entry: ["src/index.ts"],
+    outDir: "dist/neon",
+    platform: "node",
+    target: "node24",
+    format: "esm",
+    dts: false,
+    hash: false,
+    fixedExtension: true,
+    clean: true,
+    deps: {
+      alwaysBundle: [/.*/],
+      onlyBundle: false,
+    },
+    alias: {
+      "@libsql/client": "@libsql/client/http",
+    },
   },
 ]);

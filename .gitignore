@@ -6,3 +6,5 @@ pnpm-lock.yaml
 dist
 lib
 tmp
+.neon
+.env.local
