@@ -1,0 +1,6 @@
+[build]
+  command = "pnpm build && mkdir -p dist/netlify/public"
+  publish = "dist/netlify/public"
+
+[functions]
+  directory = "dist/netlify/functions"

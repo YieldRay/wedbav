@@ -13,6 +13,7 @@
     "dev:bun": "bun --watch main-dev.ts",
     "build": "tsdown",
     "deploy:neon": "pnpm build && node scripts/deploy-neon.ts",
+    "deploy:netlify": "pnpm build && node scripts/deploy-netlify.ts",
     "start": "node main.ts",
     "type-check": "tsc --noEmit",
     "check": "biome check --unsafe",

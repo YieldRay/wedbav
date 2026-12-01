@@ -63,6 +63,7 @@ Kysely ORM → SQLite / PostgreSQL / MySQL
 - **`src/xml.ts`** — `escapeXML()` and WebDAV multistatus XML builders (`davXML`)
 - **`src/connection-string.ts`** — Resolves a `WEDBAV_CONNECTION_STRING` into a Kysely dialect + `dbType` via `dialectFromConnectionString`
 - **`src/server.ts`** — default export: env-configured fetch handler for serverless runtimes; `startServer()` / `startServerFromFS()`: runtime detection (Deno/Bun/Node), server startup
+- **`netlify.ts`** — Netlify Functions v2 entry: default-exports `app.fetch` and routes every path via `config.path = "/*"`. `tsdown` bundles it with its dependencies (LibSQL HTTP alias) to `dist/netlify/functions/wedbav.mjs`; `scripts/deploy-netlify.ts` deploys it with `netlify deploy --env` values from `.env`
 - **`src/session.ts`** — JWT session cookie (`wedbav_session`): signs/verifies tokens with `hono/jwt` (HS256) and builds/parses the cookie. Secret precedence: `options.jwtSecret` → `WEDBAV_JWT_SECRET` → hash of `WEDBAV_PASSWORD` → random per-process. The cookie is only used over HTTPS (direct TLS or `X-Forwarded-Proto: https`); over plain HTTP every request still needs basic auth.
 - **`src/env.ts`** — All environment variables (`WEDBAV_USERNAME`, `WEDBAV_PASSWORD`, `PORT`, `WEDBAV_BROWSER`, `WEDBAV_LIST`, `WEDBAV_TABLE`, `WEDBAV_CONNECTION_STRING`)
 - **`src/fs-node.ts`** — Adapters: `createNodeFs()`, `createLinkFs()`, `createMemFs()` — wrap real/in-memory filesystems as `FsSubset`
