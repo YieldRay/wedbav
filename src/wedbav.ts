@@ -1,11 +1,12 @@
 import { Buffer } from "node:buffer";
+import type { Stats } from "node:fs";
 import process from "node:process";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { basicAuth } from "hono/basic-auth";
 import { showRoutes } from "hono/dev";
 import { logger } from "hono/logger";
 import { getMimeType } from "hono/utils/mime";
-import { ETAG, type FsSubset, type VStats } from "./abstract.ts";
+import { ETAG, type FsSubset } from "./abstract.ts";
 import { handleCopyMoveRequest } from "./copy_move.ts";
 import { renderEditor } from "./editor.ts";
 import { type Bindings, env } from "./env.ts";
@@ -222,7 +223,7 @@ export function createHono(fs: FsSubset, options: WedbavOptions) {
     // edge copy from being served after an edit.
     c.header("cache-control", "no-store, no-cache, must-revalidate, max-age=0");
 
-    const etag = (stat as VStats)[ETAG];
+    const etag = (stat as Stats & { [key: symbol]: string | undefined })[ETAG];
     if (etag) {
       c.header("etag", etag);
     }

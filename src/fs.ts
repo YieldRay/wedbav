@@ -151,7 +151,6 @@ class KyselyFs implements FsSubset {
   }
 
   private async _getFileStats(fileKey: string): Promise<VStats | undefined> {
-    console.assert(!fileKey.endsWith("/"), "fileKey must not end with /");
     const file = await this.$select
       .select(["created_at", "modified_at", "size", "etag"])
       .where("path", "=", fileKey)
@@ -160,13 +159,11 @@ class KyselyFs implements FsSubset {
     return undefined;
   }
   private async _getExplicitDirStats(dirKey: string): Promise<VStats | undefined> {
-    console.assert(dirKey.endsWith("/"), "dirKey must end with /");
     const dir = await this.$select.select(["created_at", "modified_at"]).where("path", "=", dirKey).executeTakeFirst();
     if (dir) return new VStats({ created_at: dir.created_at, modified_at: dir.modified_at, size: 0 }, dirKey, true);
     return undefined;
   }
   private async _getImplicitDirStats(dirKey: string): Promise<VStats | undefined> {
-    console.assert(dirKey.endsWith("/"), "dirKey must end with /");
     const dirAgg = await this.$select
       .select(({ fn }) => [
         fn.min("created_at").as("created_at"),
@@ -191,7 +188,6 @@ class KyselyFs implements FsSubset {
   private async _getDirStats(dirKey: string): Promise<VStats | undefined> {
     if (dirKey === "" || dirKey === "/") return this._getImplicitDirStats("/");
 
-    console.assert(dirKey.endsWith("/"), "dirKey must end with /");
     // First, check explicit directory row
     const explicitDir = await this._getExplicitDirStats(dirKey);
     if (explicitDir) return explicitDir;
@@ -254,21 +250,26 @@ class KyselyFs implements FsSubset {
     }
 
     await this._transaction(async () => {
-      // we should check if dest is a directory
-      const destDirKey = `${destKey}/`;
-      if (await this._getDirStats(destDirKey)) {
-        throw new VFSError("Cannot copy file to directory", { syscall: "copyfile", code: "EISDIR", path: dest });
-      }
-
-      // now we can safely copy the file
+      // The source is resolved first: a missing or directory source outranks
+      // destination errors, matching the native copyFile error precedence.
       const file = await this.$select.select(["size", "content", "etag"]).where("path", "=", srcKey).executeTakeFirst();
       if (!file) {
+        // A directory source without a trailing slash is still a directory.
+        if (await this._getDirStats(`${srcKey}/`)) {
+          throw new VFSError("Cannot copy directory to file", { syscall: "copyfile", code: "EISDIR", path: src });
+        }
         throw new VFSError("no such file or directory", {
           syscall: "copyfile",
           code: "ENOENT",
           path: src,
         });
       }
+
+      const destDirKey = `${destKey}/`;
+      if (await this._getDirStats(destDirKey)) {
+        throw new VFSError("Cannot copy file to directory", { syscall: "copyfile", code: "EISDIR", path: dest });
+      }
+      await this._assertNoFileAncestor(destKey, "copyfile", dest);
 
       const now = Date.now();
       await this.$insert
@@ -293,68 +294,127 @@ class KyselyFs implements FsSubset {
   }
 
   /**
+   * Throw `ENOTDIR` when any ancestor of `key` is a file. A path below a file
+   * has no valid parent directory; a row written there would be shadowed by
+   * the file's own path.
+   */
+  private async _assertNoFileAncestor(key: string, syscall: string, path: PathLike): Promise<void> {
+    const parents: string[] = [];
+    let parent = dirname(key);
+    while (parent !== "/" && parent !== "." && parent !== "") {
+      parents.push(parent);
+      parent = dirname(parent);
+    }
+    if (parents.length === 0) return;
+    const found = await this.$select.select("path").where("path", "in", parents).executeTakeFirst();
+    if (found) {
+      throw new VFSError("not a directory", { syscall, code: "ENOTDIR", path });
+    }
+  }
+
+  /**
+   * The first directory on the chain from the root to `dirKey` that has no row
+   * and no row below it. Implicit directories count as present. The returned
+   * path has no storage trailing slash.
+   */
+  private async _firstMissingDir(dirKey: string): Promise<string | undefined> {
+    const chain: string[] = [];
+    let current = dirKey;
+    while (current !== "/" && current !== "." && current !== "./" && current !== "") {
+      chain.push(current);
+      const parent = dirname(removeSuffixSlash(current));
+      current = parent === "/" || parent === "." || parent === "" ? parent : `${parent}/`;
+    }
+    chain.reverse();
+    for (const dir of chain) {
+      if (!(await this._getDirStats(dir))) return removeSuffixSlash(dir);
+    }
+    return undefined;
+  }
+
+  /**
    * Asynchronously rename file at oldPath to the pathname provided as newPath. In the case that newPath already exists, it will be overwritten.
    * If there is a directory at newPath, an error will be raised instead.
    */
   async rename(oldPath: PathLike, newPath: PathLike): Promise<void> {
     const oldKey = normalizePathLike(oldPath);
-    const isDir = oldKey.endsWith("/");
     const newKey = normalizePathLike(newPath);
-
-    // Renaming to the same location is a no-op (Node.js semantics).
-    if (oldKey === newKey) return;
-
-    if (isDir) {
-      const oldDirKey = oldKey;
-      const newDirKey = `${removeSuffixSlash(newKey)}/`;
-      if (oldDirKey === newDirKey) return;
-
-      await this._transaction(async () => {
-        const explicitDir = await this._getExplicitDirStats(oldKey);
-        if (explicitDir) {
-          if (await this._getExplicitDirStats(newDirKey)) {
-            throw new VFSError("file exists", { syscall: "rename", code: "EEXIST", path: newPath });
-          }
-          await this.$update.set({ path: newDirKey, modified_at: Date.now() }).where("path", "=", oldKey).execute();
-        }
-        // implicit directories cannot be renamed, rename all children instead
-        const now = Date.now();
-        const allFiles = await this.$select
-          .select(["path"])
-          .where(this._pathLikePrefix(oldDirKey))
-          .where("path", "!=", oldKey)
-          .execute();
-        for (const { path: childPath } of allFiles) {
-          // Anchored prefix replacement — do NOT use String.replace, which
-          // rewrites the first occurrence anywhere in the path.
-          const renamedPath = newDirKey + childPath.slice(oldDirKey.length);
-          await this.$update.set({ path: renamedPath, modified_at: now }).where("path", "=", childPath).execute();
-        }
-      });
-      return;
-    }
-
-    const oldFileKey = oldKey;
-    const newFileKey = newKey;
+    const oldSourceKey = removeSuffixSlash(oldKey);
+    const newDestKey = removeSuffixSlash(newKey);
+    const oldDirKey = `${oldSourceKey}/`;
+    const newDirKey = `${newDestKey}/`;
 
     await this._transaction(async () => {
-      const file = await this._getFileStats(oldFileKey);
-      if (!file) {
-        throw new VFSError("no such file or directory", {
+      const sourceFile = await this._getFileStats(oldSourceKey);
+      const sourceDir = await this._getDirStats(oldDirKey);
+
+      if (!sourceFile && !sourceDir) {
+        throw new VFSError("no such file or directory", { syscall: "rename", code: "ENOENT", path: oldPath });
+      }
+
+      // A file path ending in "/" names a directory that does not exist.
+      if (sourceFile && oldKey.endsWith("/")) {
+        throw new VFSError("not a directory", { syscall: "rename", code: "ENOTDIR", path: oldPath });
+      }
+
+      // Renaming a node to its own path is a no-op, in either spelling.
+      if (oldSourceKey === newDestKey) {
+        if (sourceFile && newKey.endsWith("/")) {
+          throw new VFSError("not a directory", { syscall: "rename", code: "ENOTDIR", path: newPath });
+        }
+        return;
+      }
+
+      // A destination below a file has no parent directory.
+      await this._assertNoFileAncestor(newDestKey, "rename", newPath);
+
+      // A directory cannot move inside its own subtree; the rewrite would move
+      // each row into a path the same rewrite is still changing.
+      if (!sourceFile && newDestKey.startsWith(oldDirKey)) {
+        throw new VFSError("invalid argument", { syscall: "rename", code: "EINVAL", path: newPath });
+      }
+
+      // A directory at the destination, explicit or implied by a child, is a conflict.
+      if (await this._getDirStats(newDirKey)) {
+        throw new VFSError(sourceFile ? "illegal operation on a directory" : "file exists", {
           syscall: "rename",
-          code: "ENOENT",
-          path: oldFileKey,
+          code: sourceFile ? "EISDIR" : "EEXIST",
+          path: newPath,
         });
       }
 
-      // check if newKey is a directory
-      const newDirKey = `${newFileKey}/`;
-      if (await this._getDirStats(newDirKey)) {
-        throw new VFSError("illegal operation on a directory", { syscall: "rename", code: "EISDIR", path: newPath });
+      if (sourceFile) {
+        if (newKey.endsWith("/")) {
+          throw new VFSError("not a directory", { syscall: "rename", code: "ENOTDIR", path: newPath });
+        }
+        // Overwrite an existing file at the destination (Node.js semantics).
+        await this.$delete.where("path", "=", newDestKey).execute();
+        await this.$update
+          .set({ path: newDestKey, modified_at: Date.now() })
+          .where("path", "=", oldSourceKey)
+          .execute();
+        return;
       }
-      // overwrite existing file at newFileKey (Node.js rename semantics)
-      await this.$delete.where("path", "=", newFileKey).execute();
-      await this.$update.set({ path: newFileKey, modified_at: Date.now() }).where("path", "=", oldFileKey).execute();
+
+      // A directory cannot replace a file.
+      if (await this._getFileStats(newDestKey)) {
+        throw new VFSError("not a directory", { syscall: "rename", code: "ENOTDIR", path: newPath });
+      }
+
+      const now = Date.now();
+      // An explicit directory moves its own row; an implicit one has no row.
+      await this.$update.set({ path: newDirKey, modified_at: now }).where("path", "=", oldDirKey).execute();
+      const children = await this.$select
+        .select(["path"])
+        .where(this._pathLikePrefix(oldDirKey))
+        .where("path", "!=", oldDirKey)
+        .execute();
+      for (const { path: childPath } of children) {
+        // Anchored prefix replacement — do NOT use String.replace, which
+        // rewrites the first occurrence anywhere in the path.
+        const renamedPath = newDirKey + childPath.slice(oldDirKey.length);
+        await this.$update.set({ path: renamedPath, modified_at: now }).where("path", "=", childPath).execute();
+      }
     });
   }
 
@@ -431,6 +491,7 @@ class KyselyFs implements FsSubset {
     if (await this._getFileStats(fileKey)) {
       throw new VFSError("file exists", { syscall: "mkdir", code: "EEXIST", path });
     }
+    await this._assertNoFileAncestor(fileKey, "mkdir", path);
 
     if (await this._getDirStats(dirKey)) {
       if (recursive) return undefined;
@@ -450,6 +511,7 @@ class KyselyFs implements FsSubset {
       }
     }
 
+    const firstCreated = recursive ? await this._firstMissingDir(dirKey) : undefined;
     const now = Date.now();
     await this.$insert
       .values({
@@ -462,10 +524,7 @@ class KyselyFs implements FsSubset {
       })
       .execute();
 
-    if (recursive) {
-      return dirKey;
-    }
-    return undefined;
+    return firstCreated;
   }
 
   async readdir(path: PathLike, options?: { withFileTypes?: false; recursive?: boolean }): Promise<string[]>;
@@ -563,6 +622,7 @@ class KyselyFs implements FsSubset {
     if (await this._getDirStats(dirKey)) {
       throw new VFSError("illegal operation on a directory", { syscall: "writeFile", code: "EISDIR", path: file });
     }
+    await this._assertNoFileAncestor(fileKey, "writeFile", file);
 
     const now = Date.now();
     const content = Buffer.from(data);
@@ -610,6 +670,11 @@ class KyselyFs implements FsSubset {
         code: "ENOENT",
         path,
       });
+    }
+
+    // A file path ending in "/" names a directory that does not exist.
+    if (String(path).endsWith("/")) {
+      throw new VFSError("not a directory", { syscall: "readFile", code: "ENOTDIR", path });
     }
 
     if (!file.content) {

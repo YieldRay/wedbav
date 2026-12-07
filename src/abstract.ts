@@ -1,5 +1,6 @@
 import type { Buffer } from "node:buffer";
 import type { Dirent, PathLike, Stats } from "node:fs";
+import { dirname } from "node:path/posix";
 import type { Readable } from "node:stream";
 import type { FilesystemTable } from "./fs.ts";
 
@@ -89,10 +90,24 @@ export const FULL_PATH = Symbol("full_path");
 export const IS_DIRECTORY = Symbol("is_directory");
 export const ETAG = Symbol("etag");
 
+type TemporalNamespace = { Instant: { fromEpochMilliseconds(ms: number): Temporal.Instant } };
+
+/** The Temporal instant for a millisecond time; undefined on runtimes without Temporal (older Node, Bun, Deno). */
+const temporalInstantFromMs = (ms: number): Temporal.Instant => {
+  const temporal = (globalThis as { Temporal?: TemporalNamespace }).Temporal;
+  return temporal ? temporal.Instant.fromEpochMilliseconds(ms) : (undefined as never);
+};
+
 export class VStats implements Stats {
   [IS_DIRECTORY]: boolean;
   [FULL_PATH]: string;
   [ETAG]: string | undefined;
+  // Node 26 adds Temporal instant fields to Stats; this synthetic stat has no
+  // Temporal values, so the members are present and undefined at runtime.
+  atimeInstant: Temporal.Instant;
+  mtimeInstant: Temporal.Instant;
+  ctimeInstant: Temporal.Instant;
+  birthtimeInstant: Temporal.Instant;
   constructor(
     {
       created_at,
@@ -117,6 +132,10 @@ export class VStats implements Stats {
     this.mtime = new Date(mAt);
     this.ctime = new Date(cAt);
     this.birthtime = new Date(cAt);
+    this.atimeInstant = temporalInstantFromMs(this.atimeMs);
+    this.mtimeInstant = temporalInstantFromMs(this.mtimeMs);
+    this.ctimeInstant = temporalInstantFromMs(this.ctimeMs);
+    this.birthtimeInstant = temporalInstantFromMs(this.birthtimeMs);
     this.size = Number(size);
   }
   isFile = (): boolean => !this[IS_DIRECTORY];
@@ -151,13 +170,11 @@ export class VDirent implements Dirent {
   parentPath: string;
   [FULL_PATH]: string;
   [IS_DIRECTORY]: boolean;
-  constructor(prefix: string, fullPath: string, isDirectory = false) {
+  constructor(_prefix: string, fullPath: string, isDirectory = false) {
     this[FULL_PATH] = fullPath;
     this[IS_DIRECTORY] = isDirectory;
-    const filePath = fullPath.replace(prefix, "");
-    const segments = filePath.split("/");
-    this.name = segments.pop()!;
-    this.parentPath = segments.join("/") || "";
+    this.name = fullPath.slice(fullPath.lastIndexOf("/") + 1);
+    this.parentPath = dirname(fullPath);
   }
   isFile = (): boolean => !this[IS_DIRECTORY];
   isDirectory = (): boolean => this[IS_DIRECTORY];
